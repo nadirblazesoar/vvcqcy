@@ -1,0 +1,18 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+//! L3 Depth-2 research session domain (`AlfarsLab`, PIT epoch & lifecycle,
+//! operational gates, and runtime telemetry/release/termination contracts).
+
+pub(crate) mod gates;
+mod in_memory;
+mod lab;
+mod lifecycle;
+pub(crate) mod runtime;
+pub(crate) mod state;
+pub(crate) mod tushare_hooks;
+
+pub use lab::{AlfarsLab, DirectLabBuildResult, resolve_symbols};
+pub(crate) use state::DataSpecOrigin;
+pub use state::{
+    CachedMarket, CachedPostprocessContext, DynamicUniverseDef, InMemoryLabState, IndustrySpec,
+    PitUniverseSummary, SessionCachedMarket, SessionCachedPostprocess, SessionSourceDigestCache,
+};

@@ -1,0 +1,746 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+//! External consumer contract test for `alfars-book` (ADR-013 Stage 1b).
+//!
+//! Exercises the public crate surface strictly with L0 (`alfars-core`, `alfars-contracts`)
+//! and L2 Depth-0 (`alfars-risk`) synthetic views — zero L1 (`alfars-data`), zero `alfars-expr`,
+//! zero `serde_json`, zero disk I/O.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::io::Write as _;
+
+use alfars_book::{
+    AlphaTransform, AssetBoxInputs, Book, BookId, BookSource, ClarabelSolverDeclaration,
+    ConstraintDeclId, DisqualifiedPolicy, FeasibilityError, GroupRiskBudgetSpec, HeuristicWeights,
+    KktSolveParams, LongOnlyControls, NumericalQualityMarkers, PortfolioMode, PreparedSection,
+    ProjectedLongOnlyControlInput, RebalanceHysteresisInput, ResearchQpCovariance, ResearchQpMode,
+    ResearchQpProblem, SectionPrepInput, SignalAllocation, SignalMatrixView, SolveStatus,
+    adjust_turnover_cap_for_feasibility, apply_off_rebalance_hard_exits, drift_weights_causal,
+    effective_max_weights, group_labels_row_from_ids, min_feasible_turnover,
+    pinned_disqualified_weight, prepare_section, resolve_group_risk_budgets,
+    should_rebalance_hysteresis, signal_to_weights, solve_kkt_section, solve_l1_capped_simplex,
+    solve_projected_long_only_controls, solve_research_qp, solve_risk_budget, tie_break_hash,
+    transform_alpha,
+};
+use alfars_contracts::domain_ids::opt::WeightArtifactId;
+use alfars_contracts::market::data_views::{
+    DailyReturnView, DailyStyleObservationsView, DailyStyleProjectionView, DataViewError,
+    EffectiveChannelView, IndustryMembershipView, TerminationNoticeView,
+};
+use alfars_contracts::market::missing::MissingReason;
+use alfars_core::codec::canonical_json::Sha256Sink;
+use alfars_core::ids::{InstrumentId, Sha256Hex};
+use alfars_core::time::{MarketTz, Timestamp, TradingDate};
+use alfars_risk::{
+    DailyStyleDeclaration, LedoitWolfDeclaration, StyleDescriptorKind, StyleModelPreset,
+    compact_ledoit_wolf_from_view, projected_daily_styles, risk_contributions,
+};
+
+const CAP: usize = 64 * 1024 * 1024;
+
+fn sha256_tag(tag: &str) -> String {
+    let mut sink = Sha256Sink::new();
+    sink.write_all(tag.as_bytes()).expect("sha256 sink write");
+    Sha256Hex::<()>::from_bytes(sink.finish().1).into_inner()
+}
+
+struct ContractIndustries {
+    as_of: TradingDate,
+    asset_keys: Vec<u64>,
+    industries: Vec<String>,
+    fp: String,
+}
+
+impl IndustryMembershipView for ContractIndustries {
+    fn as_of(&self) -> TradingDate {
+        self.as_of
+    }
+    fn asset_keys(&self) -> &[u64] {
+        &self.asset_keys
+    }
+    fn industries(&self) -> &[String] {
+        &self.industries
+    }
+    fn fingerprint(&self) -> &str {
+        &self.fp
+    }
+    fn logical_owner_bytes(&self) -> Result<usize, DataViewError> {
+        Ok(self.asset_keys.len() * 24 + 128)
+    }
+    fn project_assets(
+        &self,
+        keys: &[u64],
+    ) -> Result<Box<dyn IndustryMembershipView>, DataViewError> {
+        let mut projected = Vec::with_capacity(keys.len());
+        for &k in keys {
+            let idx = self
+                .asset_keys
+                .binary_search(&k)
+                .map_err(|_| DataViewError::new("missing asset key"))?;
+            projected.push(self.industries[idx].clone());
+        }
+        Ok(Box::new(Self {
+            as_of: self.as_of,
+            asset_keys: keys.to_vec(),
+            industries: projected,
+            fp: sha256_tag("contract-book-ind-proj"),
+        }))
+    }
+}
+
+struct ContractReturns {
+    at: Timestamp,
+    asset_keys: Vec<u64>,
+    dates: Vec<TradingDate>,
+    values: Vec<f64>,
+    lookback: usize,
+    min_obs: usize,
+    fp: String,
+    parent_fp: Option<String>,
+}
+
+impl DailyReturnView for ContractReturns {
+    fn rebalance_at(&self) -> Timestamp {
+        self.at
+    }
+    fn asset_keys(&self) -> &[u64] {
+        &self.asset_keys
+    }
+    fn dates(&self) -> &[TradingDate] {
+        &self.dates
+    }
+    fn values(&self) -> &[f64] {
+        &self.values
+    }
+    fn lookback_sessions(&self) -> usize {
+        self.lookback
+    }
+    fn minimum_observations(&self) -> usize {
+        self.min_obs
+    }
+    fn fingerprint(&self) -> &str {
+        &self.fp
+    }
+    fn parent_fingerprint(&self) -> Option<&str> {
+        self.parent_fp.as_deref()
+    }
+    fn validate_owner(&self) -> Result<(), DataViewError> {
+        Ok(())
+    }
+    fn logical_owner_bytes(&self) -> Result<usize, DataViewError> {
+        Ok(self.values.len() * 8 + self.asset_keys.len() * 8 + 256)
+    }
+}
+
+struct ContractObservations {
+    at: Timestamp,
+    instruments: Vec<InstrumentId>,
+    symbols: Vec<String>,
+    dates: Vec<TradingDate>,
+    index_close: Vec<f64>,
+    fields: BTreeMap<String, (Vec<f64>, Vec<Option<MissingReason>>)>,
+    whole_day: Vec<bool>,
+    before_listing: Vec<bool>,
+    known: Vec<bool>,
+    fp: String,
+}
+
+impl DailyStyleObservationsView for ContractObservations {
+    fn at(&self) -> Timestamp {
+        self.at
+    }
+    fn instruments(&self) -> &[InstrumentId] {
+        &self.instruments
+    }
+    fn dates(&self) -> &[TradingDate] {
+        &self.dates
+    }
+    fn observation_cutoff(&self) -> Timestamp {
+        self.at
+    }
+    fn symbols(&self) -> &[String] {
+        &self.symbols
+    }
+    fn index_close(&self) -> &[f64] {
+        &self.index_close
+    }
+    fn fingerprint(&self) -> &str {
+        &self.fp
+    }
+    fn estimated_allocation_bytes(&self) -> usize {
+        self.dates.len() * self.instruments.len() * 64 + 4096
+    }
+    fn has_suspension_support(&self) -> bool {
+        true
+    }
+    fn suspension_whole_day(&self) -> Option<&[bool]> {
+        Some(&self.whole_day)
+    }
+    fn suspension_before_listing(&self) -> Option<&[bool]> {
+        Some(&self.before_listing)
+    }
+    fn suspension_known(&self) -> Option<&[bool]> {
+        Some(&self.known)
+    }
+    fn field_values(&self, name: &str) -> Result<&[f64], DataViewError> {
+        self.fields
+            .get(name)
+            .map(|(v, _)| v.as_slice())
+            .ok_or_else(|| DataViewError::new(name))
+    }
+    fn field_missing(&self, name: &str) -> Result<&[Option<MissingReason>], DataViewError> {
+        self.fields
+            .get(name)
+            .map(|(_, m)| m.as_slice())
+            .ok_or_else(|| DataViewError::new(name))
+    }
+    fn effective_channel(&self, name: &str) -> Result<EffectiveChannelView<'_>, DataViewError> {
+        let (v, m) = self
+            .fields
+            .get(name)
+            .ok_or_else(|| DataViewError::new(name))?;
+        Ok(EffectiveChannelView {
+            values: Cow::Borrowed(v.as_slice()),
+            missing: Cow::Borrowed(m.as_slice()),
+            derived: vec![false; v.len()],
+        })
+    }
+}
+
+struct ContractProjection {
+    obs: ContractObservations,
+    ind: ContractIndustries,
+    eligible_rows: Vec<usize>,
+    industry_rows: Vec<usize>,
+    benchmark_weights: Vec<f64>,
+    age_eligible: Vec<bool>,
+    suspension_known: Vec<bool>,
+    fp: String,
+}
+
+impl DailyStyleProjectionView for ContractProjection {
+    fn observations_view(&self) -> &dyn DailyStyleObservationsView {
+        &self.obs
+    }
+    fn industries_view(&self) -> &dyn IndustryMembershipView {
+        &self.ind
+    }
+    fn eligible_rows(&self) -> &[usize] {
+        &self.eligible_rows
+    }
+    fn held_rows(&self) -> &[usize] {
+        &[]
+    }
+    fn industry_rows(&self) -> &[usize] {
+        &self.industry_rows
+    }
+    fn benchmark_weights(&self) -> &[f64] {
+        &self.benchmark_weights
+    }
+    fn age_eligible(&self) -> &[bool] {
+        &self.age_eligible
+    }
+    fn suspension_known(&self) -> &[bool] {
+        &self.suspension_known
+    }
+    fn fingerprint(&self) -> &str {
+        &self.fp
+    }
+    fn estimated_allocation_bytes(&self) -> usize {
+        self.obs.estimated_allocation_bytes() + 2048
+    }
+}
+
+struct NoOpTerminationNotices;
+
+impl TerminationNoticeView for NoOpTerminationNotices {
+    fn estimated_allocation_bytes(&self) -> usize {
+        256
+    }
+    fn validate(&self) -> Result<(), DataViewError> {
+        Ok(())
+    }
+    fn blocks(&self, _symbol: &str, _decision_at: Timestamp) -> Result<bool, DataViewError> {
+        Ok(false)
+    }
+}
+
+#[test]
+fn kkt_qp_and_erc_public_api_contract() {
+    let alpha = [0.25, 0.15, -0.05, 0.35, 0.10, -0.10];
+    let h_prev = [0.20, 0.20, 0.15, 0.15, 0.15, 0.15];
+    let lb = [0.0; 6];
+    let ub = [0.35; 6];
+    let groups = [1, 1, 1, 2, 2, 2];
+
+    let kkt_simplex = solve_l1_capped_simplex(&alpha, &h_prev, &lb, &ub, 6.0, 0.05, 1.0).unwrap();
+    assert!((kkt_simplex.iter().sum::<f64>() - 1.0).abs() <= 1e-10);
+
+    let kkt_params = KktSolveParams {
+        gamma: 6.0,
+        lam_tc: 0.05,
+        max_group_weight: Some(0.60),
+        max_turnover_1way: Some(0.25),
+        min_pos_weight: 0.02,
+        target_sum: 1.0,
+    };
+    let kkt_sec = solve_kkt_section(&alpha, &h_prev, &lb, &ub, Some(&groups), &kkt_params).unwrap();
+    assert!((kkt_sec.iter().sum::<f64>() - 1.0).abs() <= 1e-8);
+    assert!(kkt_sec.iter().all(|&w| w == 0.0 || w >= 0.02 - 1e-9));
+
+    // Research QP with `covariance = None` matches exact `solve_l1_capped_simplex`.
+    let qp_none = solve_research_qp(&ResearchQpProblem {
+        mode: ResearchQpMode::LongOnly,
+        alpha: &alpha,
+        h_prev: &h_prev,
+        lb: &lb,
+        ub: &ub,
+        covariance: ResearchQpCovariance::None,
+        risk_aversion: 0.0,
+        regularization_l2: 6.0,
+        turnover_l1: 0.05,
+        turnover_l2: 0.0,
+        max_turnover_1way: None,
+        min_pos_weight: 0.0,
+        target_sum: 1.0,
+        gross_limit: None,
+        group_ids: None,
+        group_neutral: false,
+        max_group_weight: None,
+        styles: None,
+        n_styles: 0,
+        style_neutral: false,
+        style_bounds: None,
+        benchmark_weights: None,
+        active_risk: false,
+        max_active_weight: None,
+        enforce_target_sum: true,
+        net_bounds: None,
+        solver_tol: 1e-9,
+        solver_max_iter: 400,
+    })
+    .unwrap();
+    assert_eq!(qp_none.status, "solved");
+    for (a, b) in qp_none.weights.iter().zip(&kkt_simplex) {
+        assert!((a - b).abs() <= 1e-6);
+    }
+
+    // Research QP with dense covariance & group cap.
+    let cov = [
+        0.04, 0.008, 0.004, 0.002, 0.002, 0.001, //
+        0.008, 0.05, 0.006, 0.003, 0.002, 0.001, //
+        0.004, 0.006, 0.03, 0.002, 0.002, 0.001, //
+        0.002, 0.003, 0.002, 0.06, 0.009, 0.005, //
+        0.002, 0.002, 0.002, 0.009, 0.04, 0.004, //
+        0.001, 0.001, 0.001, 0.005, 0.004, 0.05,
+    ];
+    let qp_dense = solve_research_qp(&ResearchQpProblem {
+        mode: ResearchQpMode::LongOnly,
+        alpha: &alpha,
+        h_prev: &h_prev,
+        lb: &lb,
+        ub: &ub,
+        covariance: ResearchQpCovariance::Dense(&cov),
+        risk_aversion: 2.0,
+        regularization_l2: 0.1,
+        turnover_l1: 0.01,
+        turnover_l2: 0.05,
+        max_turnover_1way: Some(0.40),
+        min_pos_weight: 0.0,
+        target_sum: 1.0,
+        gross_limit: None,
+        group_ids: Some(&groups),
+        group_neutral: false,
+        max_group_weight: Some(0.60),
+        styles: None,
+        n_styles: 0,
+        style_neutral: false,
+        style_bounds: None,
+        benchmark_weights: None,
+        active_risk: false,
+        max_active_weight: None,
+        enforce_target_sum: true,
+        net_bounds: None,
+        solver_tol: 1e-8,
+        solver_max_iter: 400,
+    })
+    .unwrap();
+    assert_eq!(qp_dense.status, "solved");
+    assert!(qp_dense.max_constraint_residual <= 1e-7);
+
+    // ERC / Risk Budgeting contract + independent `alfars_risk::risk_contributions` check.
+    let budgets = [0.25, 0.20, 0.15, 0.15, 0.15, 0.10];
+    let erc = solve_risk_budget(&cov, 6, &budgets, 1.0, 1e-10, 100).unwrap();
+    assert!(erc.converged);
+    assert!(erc.max_budget_error <= 1e-10);
+    let rc_check = risk_contributions(&cov, &erc.weights).unwrap();
+    for (rc, b) in rc_check.iter().zip(&budgets) {
+        assert!((rc - b).abs() <= 1e-9);
+    }
+}
+
+#[test]
+fn dynamic_k_projected_controls_and_market_tz_contract() {
+    let at = Timestamp::from_civil_utc(2025, 4, 2, 18, 0, 0, 0).unwrap();
+    let (h, t, n) = (25usize, 15usize, 18usize);
+
+    for (tz, descriptors) in [
+        (
+            MarketTz::Utc,
+            vec![StyleDescriptorKind::Size, StyleDescriptorKind::BookToPrice],
+        ),
+        (
+            MarketTz::AsiaShanghai,
+            StyleModelPreset::AsiaBarra7.declaration().descriptors,
+        ),
+    ] {
+        let as_of = at.trading_date_in(tz).unwrap();
+        let dates: Vec<TradingDate> = (0..h)
+            .map(|d| TradingDate::from_days(as_of.days() - h as u64 + d as u64))
+            .collect();
+        let mut state = 0x5EED_C047_u64;
+        let mut next_u = || -> f64 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 11) as f64) / ((1u64 << 53) as f64) - 0.5
+        };
+        let mut idx_level = 4000.0;
+        let mut index_close = Vec::with_capacity(h);
+        for _ in 0..h {
+            idx_level *= 1.0 + next_u() * 0.02;
+            index_close.push(idx_level);
+        }
+        let cells = h * n;
+        let mut close = vec![0.0; cells];
+        let mut cap = vec![0.0; cells];
+        let mut turnover = vec![0.0; cells];
+        let mut pb = vec![0.0; cells];
+        let mut px: Vec<f64> = (0..n).map(|i| 15.0 + i as f64).collect();
+        for row in 0..h {
+            let mkt = if row == 0 {
+                0.0
+            } else {
+                index_close[row] / index_close[row - 1] - 1.0
+            };
+            for (i, price) in px.iter_mut().enumerate() {
+                if row > 0 {
+                    let r =
+                        ((0.5 + 0.08 * (i % 6) as f64) * mkt + next_u() * 0.03).clamp(-0.08, 0.08);
+                    *price *= 1.0 + r;
+                }
+                let x = i as f64 / (n - 1) as f64;
+                let idx = row * n + i;
+                close[idx] = *price;
+                cap[idx] =
+                    (18.5 + 5.0 * x + (x - 0.5).powi(3)).exp() * (*price / (15.0 + i as f64));
+                turnover[idx] = (0.4 + 0.3 * ((i * 5) % n) as f64 + next_u() * 0.1).max(0.05);
+                pb[idx] = 0.8 + 0.4 * ((i * 3) % n) as f64 + next_u() * 0.12;
+            }
+        }
+        let mut fields = BTreeMap::new();
+        fields.insert("close".into(), (close.clone(), vec![None; cells]));
+        fields.insert("total_mv".into(), (cap, vec![None; cells]));
+        fields.insert("turnover_rate".into(), (turnover, vec![None; cells]));
+        fields.insert("pb".into(), (pb, vec![None; cells]));
+
+        let instruments: Vec<InstrumentId> =
+            (1..=n as u64).map(|k| InstrumentId::new(k * 10)).collect();
+        let asset_keys: Vec<u64> = instruments.iter().map(|id| id.as_u64()).collect();
+        let obs = ContractObservations {
+            at,
+            instruments,
+            symbols: (0..n).map(|i| format!("PUB{i:03}")).collect(),
+            dates: dates.clone(),
+            index_close,
+            fields,
+            whole_day: vec![false; cells],
+            before_listing: vec![false; cells],
+            known: vec![true; cells],
+            fp: sha256_tag("pub-ctrl-obs"),
+        };
+        let ind = ContractIndustries {
+            as_of,
+            asset_keys: asset_keys.clone(),
+            industries: (0..n).map(|i| format!("SEC_{}", i % 3)).collect(),
+            fp: sha256_tag("pub-ctrl-ind"),
+        };
+        let proj_fp = sha256_tag(&format!("pub-ctrl-proj-{}", descriptors.len()));
+        let projection = ContractProjection {
+            obs,
+            ind,
+            eligible_rows: (0..n).collect(),
+            industry_rows: (0..n).collect(),
+            benchmark_weights: vec![1.0 / (n as f64); n],
+            age_eligible: vec![true; n],
+            suspension_known: vec![true; n],
+            fp: proj_fp.clone(),
+        };
+        let expected_k = descriptors.len();
+        let decl = DailyStyleDeclaration {
+            descriptors,
+            market_tz: tz,
+            beta_lookback_sessions: 15,
+            beta_minimum_observations: 8,
+            momentum_lookback_sessions: 12,
+            momentum_skip_sessions: 2,
+            liquidity_sessions: 5,
+            verified_suspensions: true,
+            ..DailyStyleDeclaration::asia_barra7()
+        };
+        let styles = projected_daily_styles(&projection, &decl, CAP).unwrap();
+        let cov_rows = styles.covariance_rows(&projection).unwrap();
+        let cov_keys: Vec<u64> = cov_rows.iter().map(|&i| asset_keys[i]).collect();
+        let mut ret_values = Vec::with_capacity(t * cov_rows.len());
+        for r in 0..t {
+            let d = h - t + r;
+            for &row in &cov_rows {
+                ret_values.push(close[d * n + row] / close[(d - 1) * n + row] - 1.0);
+            }
+        }
+        let returns = ContractReturns {
+            at,
+            asset_keys: cov_keys,
+            dates: dates[h - t..h].to_vec(),
+            values: ret_values,
+            lookback: t,
+            min_obs: t,
+            fp: sha256_tag(&format!("pub-ctrl-ret-{expected_k}")),
+            parent_fp: Some(proj_fp),
+        };
+        let lw_decl = LedoitWolfDeclaration {
+            lookback_sessions: t,
+            minimum_observations: t,
+        };
+        let cov = compact_ledoit_wolf_from_view(&lw_decl, &returns, at, CAP).unwrap();
+        let controls = LongOnlyControls {
+            max_position: 0.25,
+            one_way_turnover_limit: 0.30,
+            industry_active_bound: 0.05,
+            style_active_bound: 0.20,
+            risk_aversion: 2.0,
+            position_tracking_penalty: 1.0,
+            turnover_penalty: 0.01,
+            solver: ClarabelSolverDeclaration {
+                tolerance: 1e-8,
+                max_iterations: 500,
+            },
+        };
+        let target_positions = vec![1.0 / (n as f64); n];
+        let notices = NoOpTerminationNotices;
+        let out = solve_projected_long_only_controls(&ProjectedLongOnlyControlInput {
+            termination_notices: Some(&notices),
+            projection: &projection,
+            styles: &styles,
+            covariance_source: &returns,
+            covariance: &cov,
+            target_positions: &target_positions,
+            previous_weights: None,
+            controls: &controls,
+            max_task_allocation_bytes: CAP,
+        })
+        .unwrap();
+        assert_eq!(out.style_active.len(), expected_k);
+        assert!(out.max_constraint_violation <= controls.solver.tolerance);
+    }
+}
+
+#[test]
+fn book_verified_metadata_explicit_market_tz_contract() {
+    let id = BookId(7);
+    assert_eq!(id.0, 7);
+    let cdecl_id = ConstraintDeclId::new(11);
+    assert_eq!(cdecl_id.0, 11);
+
+    let at = Timestamp::from_civil_utc(2025, 4, 2, 18, 0, 0, 0).unwrap();
+    let markers = NumericalQualityMarkers {
+        condition_number: None,
+        solve_status: SolveStatus::Converged,
+        constraint_violations: Vec::new(),
+    };
+    let weight_id = WeightArtifactId::from_digest([0x22; 32]);
+    let book = Book::verified_metadata(
+        at,
+        vec![InstrumentId::new(1), InstrumentId::new(2)],
+        markers.clone(),
+        &weight_id,
+        &sha256_tag("pub-sig"),
+        MarketTz::Utc,
+    )
+    .unwrap();
+    book.validate_verified_metadata(MarketTz::Utc).unwrap();
+    assert!(matches!(
+        book.validate_verified_metadata(MarketTz::AsiaShanghai),
+        Err(FeasibilityError::Declaration { .. })
+    ));
+    assert_eq!(book.source(), BookSource::Optimized);
+    assert_eq!(book.weights_artifact(), weight_id.as_str());
+    assert_eq!(book.neutral_rebalance_at(), Some(at));
+}
+
+#[test]
+fn prep_heuristic_and_erc_group_budgets_public_api_contract() {
+    // 1. Hierarchical group risk budgets -> solve_risk_budget end-to-end.
+    let gids = [1, 1, 2, -1];
+    let labels = group_labels_row_from_ids(&gids, None, None);
+    let gmap = BTreeMap::from([("1.0".to_string(), 0.6), ("2".to_string(), 0.4)]);
+    let act_idx = [0, 1, 2, 3];
+    let budgets =
+        resolve_group_risk_budgets(GroupRiskBudgetSpec::GroupMap(&gmap), &act_idx, &labels)
+            .unwrap();
+    assert!((budgets[0] - 0.3).abs() <= 1e-12);
+    assert!((budgets[1] - 0.3).abs() <= 1e-12);
+    assert!((budgets[2] - 0.4).abs() <= 1e-12);
+    assert_eq!(budgets[3], 0.0);
+
+    let cov4 = [
+        0.04, 0.01, 0.002, 0.0, //
+        0.01, 0.05, 0.002, 0.0, //
+        0.002, 0.002, 0.02, 0.0, //
+        0.0, 0.0, 0.0, 0.03,
+    ];
+    let rb_sol = solve_risk_budget(&cov4, 4, &budgets, 1.0, 1e-10, 100).unwrap();
+    assert!(rb_sol.converged);
+    assert_eq!(rb_sol.weights[3], 0.0);
+    assert!((rb_sol.risk_contributions[0] + rb_sol.risk_contributions[1] - 0.6).abs() <= 1e-8);
+    assert!((rb_sol.risk_contributions[2] - 0.4).abs() <= 1e-8);
+
+    // 2. Pre-solve prep pipeline -> KKT solver + drift/hard-exit/hysteresis.
+    assert_eq!(
+        PortfolioMode::parse("long_only").unwrap(),
+        PortfolioMode::LongOnly
+    );
+    assert_eq!(AlphaTransform::parse("rank").unwrap(), AlphaTransform::Rank);
+    assert_eq!(
+        DisqualifiedPolicy::parse("hold").unwrap(),
+        DisqualifiedPolicy::Hold
+    );
+
+    let raw_sig = [0.2, 0.8, 0.5, 0.1];
+    let elig = [true, true, true, false];
+    let alpha = transform_alpha(&raw_sig, &elig, AlphaTransform::Rank);
+    let max_w = effective_max_weights(
+        4,
+        0.50,
+        None,
+        Some(&[800_000.0, 800_000.0, 800_000.0, 200_000.0]),
+        Some(1_000_000.0),
+        0.5,
+    );
+    let pin_check = pinned_disqualified_weight(
+        PortfolioMode::LongOnly,
+        DisqualifiedPolicy::Hold,
+        AssetBoxInputs {
+            h_prev: 0.20,
+            min_weight: 0.0,
+            max_weight: max_w[3],
+            can_buy: true,
+            can_sell: true,
+        },
+    );
+    assert!((pin_check - 0.10).abs() <= 1e-12);
+
+    let PreparedSection {
+        act_idx,
+        alpha_act,
+        hp_act,
+        lb_act,
+        ub_act,
+        pinned_weights,
+        pinned_sum,
+        ..
+    } = prepare_section(&SectionPrepInput {
+        mode: PortfolioMode::LongOnly,
+        disqualified_policy: DisqualifiedPolicy::Hold,
+        alpha: &alpha,
+        eligible: &elig,
+        h_prev: &[0.30, 0.30, 0.20, 0.20],
+        min_weights: &[0.0; 4],
+        max_weights: &max_w,
+        can_buy: None,
+        can_sell: None,
+        obs_counts: Some(&[30, 30, 30, 5]),
+        min_cov_obs: 20,
+        eligible_only_active: false,
+    })
+    .unwrap();
+    assert_eq!(act_idx, vec![0, 1, 2]);
+    assert!((pinned_weights[3] - 0.10).abs() <= 1e-12);
+
+    let min_to = min_feasible_turnover(&hp_act, &lb_act, &ub_act, Some(1.0 - pinned_sum), None);
+    let eff_cap =
+        adjust_turnover_cap_for_feasibility(PortfolioMode::LongOnly, 1.0, 1.0, Some(0.05), min_to);
+    let w_act = solve_kkt_section(
+        &alpha_act,
+        &hp_act,
+        &lb_act,
+        &ub_act,
+        None,
+        &KktSolveParams {
+            gamma: 5.0,
+            lam_tc: 0.01,
+            max_group_weight: None,
+            max_turnover_1way: eff_cap,
+            min_pos_weight: 0.0,
+            target_sum: 1.0 - pinned_sum,
+        },
+    )
+    .unwrap();
+    assert!((w_act.iter().sum::<f64>() + pinned_sum - 1.0).abs() <= 1e-8);
+
+    let drifted = drift_weights_causal(&[0.5, 0.5], Some(&[0.10, -0.10]), PortfolioMode::LongOnly);
+    assert!((drifted.iter().sum::<f64>() - 1.0).abs() <= 1e-12);
+    let (exited, changed) = apply_off_rebalance_hard_exits(
+        &drifted,
+        &[0.5, 0.0],
+        None,
+        DisqualifiedPolicy::ForceExit,
+        None,
+    );
+    assert!(changed);
+    assert_eq!(exited[1], 0.0);
+    assert!(should_rebalance_hysteresis(&RebalanceHysteresisInput {
+        candidate_weights: &[0.7, 0.3],
+        reference_weights: &[0.5, 0.5],
+        has_rebalanced: true,
+        prev_eligible: &[true, true],
+        cur_eligible: &[true, true],
+        drift_band: Some(0.10),
+        max_hold_days: None,
+        days_since_rebalance: 1,
+    }));
+
+    // 3. Heuristic single-book allocator contract.
+    let dates = vec![
+        TradingDate::from_days(20_100),
+        TradingDate::from_days(20_101),
+        TradingDate::from_days(20_102),
+    ];
+    let symbols = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+    assert_eq!(tie_break_hash(20_101, "A"), tie_break_hash(20_101, "A"));
+    let HeuristicWeights {
+        weights,
+        skip_rebalance,
+    } = signal_to_weights(
+        &SignalMatrixView {
+            dates: &dates,
+            values: &[0.0, 0.0, 0.0, 1.0, 3.0, 2.0, 2.5, 1.0, 3.0],
+            valid_mask: &[true; 9],
+            symbols: &symbols,
+        },
+        &SignalAllocation {
+            top_k: Some(1),
+            top_hold: Some(2),
+            rebalance_every: 1,
+            warmup: 1,
+            min_score: None,
+            fallback: None,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(skip_rebalance, vec![false, false, false]);
+    assert_eq!(&weights[0..3], &[0.0, 0.0, 0.0]);
+    assert_eq!(&weights[3..6], &[0.0, 1.0, 0.0]);
+    assert_eq!(&weights[6..9], &[0.0, 0.0, 1.0]);
+}

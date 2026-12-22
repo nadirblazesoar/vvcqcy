@@ -1,0 +1,36 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "alfars-persistence"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Crash-safe atomic filesystem writes, content-addressed storage, checkpoints, LZ4 compression, and hash-chained WALs for alfa.rs."
+keywords = ["persistence", "wal", "atomic-write", "cas", "lz4"]
+categories = ["filesystem", "database"]
+
+[dependencies]
+alfars-core.workspace = true
+lz4.workspace = true
+serde.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+cap-fs-ext.workspace = true
+cap-std.workspace = true
+tempfile.workspace = true
+windows-permissions.workspace = true
+winsafe.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

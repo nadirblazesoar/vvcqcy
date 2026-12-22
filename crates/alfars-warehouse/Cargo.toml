@@ -1,0 +1,34 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "alfars-warehouse"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Passive factor and artifact registry with physical research/production isolation and Parquet indexing for alfa.rs."
+keywords = ["quantitative-finance", "factor-warehouse", "parquet", "governance", "registry"]
+categories = ["finance", "database"]
+
+[dependencies]
+alfars-audit.workspace = true
+alfars-contracts.workspace = true
+alfars-core.workspace = true
+alfars-diag.workspace = true
+alfars-expr.workspace = true
+alfars-persistence.workspace = true
+arrow.workspace = true
+parquet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+bytes.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

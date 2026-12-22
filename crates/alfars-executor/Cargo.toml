@@ -1,0 +1,30 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "alfars-executor"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "T+1 settlement, NAV compounding, intraday snapshot and FIFO MBO matching, and optional CUDA backtest execution for alfa.rs."
+keywords = ["quantitative-finance", "backtesting", "execution", "orderbook", "trading"]
+categories = ["finance", "simulation"]
+
+[features]
+gpu = ["dep:cudarc"]
+
+[dependencies]
+alfars-contracts.workspace = true
+alfars-core.workspace = true
+alfars-portfolio.workspace = true
+chrono.workspace = true
+cudarc = { workspace = true, optional = true }
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,24 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "alfars-audit"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "WAL-backed governance audit engine, hash-chained factor decisions, promotion verification, and post-trade reconciliation for alfa.rs."
+keywords = ["quantitative-finance", "audit", "governance", "reconciliation", "wal"]
+categories = ["finance", "database"]
+
+[dependencies]
+alfars-contracts.workspace = true
+alfars-core.workspace = true
+alfars-persistence.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

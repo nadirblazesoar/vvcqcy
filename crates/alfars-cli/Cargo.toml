@@ -1,0 +1,63 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "alfars-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Command-line tools for Tushare and AkShare market data ingestion, Parquet Hive migration, config bootstrap, and cluster control in alfa.rs."
+keywords = ["quantitative-finance", "cli", "market-data", "parquet", "ingestion"]
+categories = ["finance", "command-line-utilities"]
+
+[dependencies]
+alfars-core.workspace = true
+alfars-data.workspace = true
+alfars-distributed.workspace = true
+alfars-persistence.workspace = true
+anyhow.workspace = true
+arrow.workspace = true
+chrono.workspace = true
+parquet.workspace = true
+rayon.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[bin]]
+name = "alfars"
+path = "src/bin/alfars.rs"
+
+[[bin]]
+name = "alfars-worker"
+path = "src/bin/alfars_worker.rs"
+
+[[bin]]
+name = "alfars-coordinator"
+path = "src/bin/alfars_coordinator.rs"
+
+[[bin]]
+name = "fetch-tushare"
+path = "src/bin/fetch_tushare.rs"
+
+[[bin]]
+name = "fetch-akshare"
+path = "src/bin/fetch_akshare.rs"
+
+[[bin]]
+name = "migrate_lake"
+path = "src/bin/migrate_lake.rs"
+
+[lints]
+workspace = true

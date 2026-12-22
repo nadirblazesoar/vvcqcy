@@ -1,0 +1,29 @@
+[package]
+name = "alfars-mine"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Deterministic genetic programming and LLM-assisted alpha factor mining engine with grammar checks for alfa.rs."
+keywords = ["quantitative-finance", "factor-mining", "genetic-programming", "alpha", "llm"]
+categories = ["finance", "algorithms", "science"]
+
+[dependencies]
+alfars-contracts.workspace = true
+alfars-core.workspace = true
+alfars-data.workspace = true
+alfars-diag.workspace = true
+alfars-expr.workspace = true
+alfars-persistence.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

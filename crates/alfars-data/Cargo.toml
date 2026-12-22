@@ -1,0 +1,48 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "alfars-data"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Read-only point-in-time columnar market data plane over Arrow, Parquet Hive lakes, AkShare, and ClickHouse for alfa.rs."
+keywords = ["quantitative-finance", "market-data", "arrow", "parquet", "point-in-time"]
+categories = ["finance", "database", "science"]
+
+[features]
+test-support = []
+
+[dependencies]
+ahash.workspace = true
+alfars-contracts.workspace = true
+alfars-core.workspace = true
+alfars-finmath.workspace = true
+anyhow.workspace = true
+arrow.workspace = true
+bytes.workspace = true
+calamine.workspace = true
+chrono.workspace = true
+clickhouse.workspace = true
+csv.workspace = true
+encoding_rs.workspace = true
+parquet.workspace = true
+rayon.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+cap-fs-ext.workspace = true
+cap-std.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

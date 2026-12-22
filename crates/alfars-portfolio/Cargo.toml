@@ -1,0 +1,20 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "alfars-portfolio"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Multi-sleeve portfolio blending, mark-to-market valuation, deadzone filtering, and lot-rounded rebalance planning for alfa.rs."
+keywords = ["quantitative-finance", "portfolio", "rebalancing", "trading", "multi-sleeve"]
+categories = ["finance", "algorithms"]
+
+[dependencies]
+alfars-contracts.workspace = true
+alfars-core.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

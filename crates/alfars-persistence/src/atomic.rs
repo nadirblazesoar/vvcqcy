@@ -1,0 +1,1323 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+//! Cross-platform atomic file/directory publication, process locking, and
+//! safe no-follow stale temp/staging cleanup (ADR-009 Domain 2).
+//!
+//! Depends strictly on `{fs, error}` (zero `blob`, `checkpoint`, `wal`, or `legacy`).
+
+pub mod lock {
+    //! Cross-platform exclusive process file lock (ADR-009 Domain 2: `atomic::lock`).
+    //!
+    //! Enforces no-follow regular-file opening (`O_NOFOLLOW | O_CLOEXEC` + `nlink == 1`
+    //! on Unix; `WindowsStableDirectory` guarded open on Windows), non-blocking
+    //! exclusive acquisition, and automatic unlock on `Drop`.
+
+    use std::fs::File;
+    use std::path::{Path, PathBuf};
+
+    use crate::error::PersistenceError;
+
+    fn open_lock_file(path: &Path) -> Result<(File, PathBuf), PersistenceError> {
+        let parent = path.parent().ok_or_else(|| {
+            PersistenceError::InvalidConfig(format!(
+                "lock path {} must have a parent directory",
+                path.display()
+            ))
+        })?;
+        let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+            PersistenceError::InvalidConfig(format!(
+                "lock path {} must end with a valid UTF-8 filename",
+                path.display()
+            ))
+        })?;
+
+        #[cfg(unix)]
+        {
+            use crate::fs::unix::{
+                UnixStableDirectory, open_or_create_regular_nofollow, validate_single_component,
+            };
+            validate_single_component(file_name)?;
+            let abs_parent = if parent.is_absolute() {
+                parent.to_path_buf()
+            } else {
+                std::path::absolute(parent).map_err(|error| {
+                    PersistenceError::InvalidConfig(format!(
+                        "normalize lock parent failed: {error}"
+                    ))
+                })?
+            };
+            let dir = UnixStableDirectory::open(&abs_parent)?;
+            let file = open_or_create_regular_nofollow(&dir, file_name, 0o600)?;
+            Ok((file, abs_parent.join(file_name)))
+        }
+
+        #[cfg(windows)]
+        {
+            use std::fs::OpenOptions;
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let abs_parent = crate::fs::windows_lexical_absolute(parent)
+                .map_err(PersistenceError::InvalidConfig)?;
+            let dir_guard = crate::fs::windows::WindowsStableDirectory::open(&abs_parent)
+                .map_err(PersistenceError::Io)?;
+            let target = crate::fs::windows_lexical_absolute(&abs_parent.join(file_name))
+                .map_err(PersistenceError::InvalidConfig)?;
+            // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000) prevents following reparse points.
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .custom_flags(0x0020_0000)
+                .open(&target)
+                .map_err(|error| {
+                    PersistenceError::Io(format!("open Windows lock file failed: {error}"))
+                })?;
+            crate::fs::windows::inspect_physical_object(
+                &file,
+                crate::fs::windows::WindowsNodeKind::File,
+                Some(dir_guard.volume_serial()),
+            )
+            .map_err(PersistenceError::Integrity)?;
+            dir_guard
+                .revalidate()
+                .map_err(PersistenceError::Integrity)?;
+            Ok((file, target))
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (parent, file_name);
+            Err(PersistenceError::UnsupportedFilesystem(
+                "file locking is unsupported on this platform".into(),
+            ))
+        }
+    }
+
+    fn try_lock_exclusive_os(file: &File) -> Result<(), PersistenceError> {
+        #[cfg(unix)]
+        {
+            crate::fs::unix::flock_fd(file, crate::fs::unix::UnixLockMode::ExclusiveNonBlocking)
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::WouldBlock {
+                        PersistenceError::Busy("file lock is already held by another owner".into())
+                    } else {
+                        PersistenceError::Io(format!("exclusive flock failed: {error}"))
+                    }
+                })
+        }
+        #[cfg(windows)]
+        {
+            file.try_lock().map_err(|err| match err {
+                std::fs::TryLockError::WouldBlock => {
+                    PersistenceError::Busy("file lock is already held by another owner".into())
+                }
+                std::fs::TryLockError::Error(io_err) => {
+                    PersistenceError::Io(format!("Windows try_lock failed: {io_err}"))
+                }
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = file;
+            Err(PersistenceError::UnsupportedFilesystem(
+                "file locking is unsupported on this platform".into(),
+            ))
+        }
+    }
+
+    fn unlock_file_os(file: &File) -> Result<(), PersistenceError> {
+        #[cfg(unix)]
+        {
+            crate::fs::unix::flock_fd(file, crate::fs::unix::UnixLockMode::Unlock)
+                .map_err(|error| PersistenceError::Io(format!("flock unlock failed: {error}")))
+        }
+        #[cfg(windows)]
+        {
+            file.unlock()
+                .map_err(|error| PersistenceError::Io(format!("Windows unlock failed: {error}")))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = file;
+            Err(PersistenceError::UnsupportedFilesystem(
+                "file unlocking is unsupported on this platform".into(),
+            ))
+        }
+    }
+
+    /// Exclusive process-level advisory file lock (automatically unlocked on `Drop`).
+    pub struct ExclusiveFileLock {
+        file: File,
+        path: PathBuf,
+        unlocked: bool,
+    }
+
+    impl ExclusiveFileLock {
+        /// Attempts a non-blocking exclusive lock acquisition, returning
+        /// `Err(PersistenceError::Busy(_))` immediately on contention.
+        pub fn try_acquire(path: &Path) -> Result<Self, PersistenceError> {
+            let (file, canonical_path) = open_lock_file(path)?;
+            try_lock_exclusive_os(&file)?;
+            Ok(Self {
+                file,
+                path: canonical_path,
+                unlocked: false,
+            })
+        }
+
+        /// Explicitly unlocks and consumes the lock handle.
+        pub fn unlock(mut self) -> Result<(), PersistenceError> {
+            if !self.unlocked {
+                unlock_file_os(&self.file)?;
+                self.unlocked = true;
+            }
+            Ok(())
+        }
+
+        /// Returns the normalized path of the locked file.
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for ExclusiveFileLock {
+        fn drop(&mut self) {
+            if !self.unlocked {
+                let _ = unlock_file_os(&self.file);
+                self.unlocked = true;
+            }
+        }
+    }
+}
+
+pub use lock::ExclusiveFileLock;
+
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::error::PersistenceError;
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+/// Durability and creation options for atomic file publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtomicWriteOptions {
+    /// Whether to create missing parent directories before staging the file.
+    pub create_parents: bool,
+    /// Unix permission bits for newly created temp/target files (default `0o600`).
+    pub unix_mode: Option<u32>,
+    /// Whether to `fsync` the parent directory after atomic rename (default `true`).
+    pub sync_parent: bool,
+}
+
+impl Default for AtomicWriteOptions {
+    fn default() -> Self {
+        Self {
+            create_parents: false,
+            unix_mode: Some(0o600),
+            sync_parent: true,
+        }
+    }
+}
+
+fn next_temp_name(base_name: &str) -> String {
+    let pid = std::process::id();
+    let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let nonce = uuid::Uuid::new_v4().simple();
+    format!(".{base_name}.{pid}.{seq}.{nonce}.tmp")
+}
+
+fn split_parent_and_name(
+    path: &Path,
+    create_parents: bool,
+) -> Result<(PathBuf, String), PersistenceError> {
+    let raw_parent = path.parent().ok_or_else(|| {
+        PersistenceError::InvalidConfig(format!(
+            "target path {} has no parent directory",
+            path.display()
+        ))
+    })?;
+    let parent = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_parent
+    };
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| {
+            PersistenceError::InvalidConfig(format!(
+                "target path {} must end with a valid UTF-8 filename",
+                path.display()
+            ))
+        })?;
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(PersistenceError::InvalidConfig(format!(
+            "target filename {name:?} must be a single literal component"
+        )));
+    }
+    if create_parents && !raw_parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            PersistenceError::Io(format!(
+                "create parent directory {} failed: {error}",
+                parent.display()
+            ))
+        })?;
+    }
+    #[cfg(windows)]
+    let abs_parent =
+        crate::fs::windows_lexical_absolute(parent).map_err(PersistenceError::InvalidConfig)?;
+    #[cfg(not(windows))]
+    let abs_parent = if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        std::path::absolute(parent).map_err(|error| {
+            PersistenceError::InvalidConfig(format!("normalize parent directory failed: {error}"))
+        })?
+    };
+    Ok((abs_parent, name.to_owned()))
+}
+
+/// Atomically writes `bytes` to `path` via an exclusive sibling temp file,
+/// `file.sync_all()`, single-step atomic replacement, and parent directory `fsync`.
+pub fn write_bytes_atomic(
+    path: &Path,
+    bytes: &[u8],
+    options: &AtomicWriteOptions,
+) -> Result<(), PersistenceError> {
+    write_with_atomic(path, options, |file| {
+        file.write_all(bytes)
+            .map_err(|error| PersistenceError::Io(format!("atomic temp write failed: {error}")))
+    })
+}
+
+/// Streaming atomic file replacement: opens an exclusive sibling temp file,
+/// invokes `write_fn(&mut file)`, flushes via `sync_all()`, atomically replaces
+/// `path`, and optionally syncs the parent directory. On any failure before
+/// replacement completes, the temp file is unlinked and any prior `path` stays intact.
+pub fn write_with_atomic<F>(
+    path: &Path,
+    options: &AtomicWriteOptions,
+    write_fn: F,
+) -> Result<(), PersistenceError>
+where
+    F: FnOnce(&mut File) -> Result<(), PersistenceError>,
+{
+    let (parent_path, target_name) = split_parent_and_name(path, options.create_parents)?;
+    let temp_name = next_temp_name(&target_name);
+
+    #[cfg(unix)]
+    {
+        let dir = crate::fs::unix::UnixStableDirectory::open(&parent_path)?;
+        let mode = options.unix_mode.unwrap_or(0o600);
+        let mut temp_file = dir.create_exclusive_temp(&temp_name, mode)?;
+        let write_result = write_fn(&mut temp_file).and_then(|()| {
+            temp_file
+                .sync_all()
+                .map_err(|error| PersistenceError::Io(format!("atomic temp sync failed: {error}")))
+        });
+        drop(temp_file);
+        if let Err(error) = write_result {
+            let _ = dir.unlink_at(&temp_name, false);
+            return Err(error);
+        }
+        if let Err(error) = dir.rename_replace_at(&temp_name, &dir, &target_name) {
+            let _ = dir.unlink_at(&temp_name, false);
+            return Err(error);
+        }
+        if options.sync_parent {
+            dir.sync_all().map_err(|error| {
+                PersistenceError::WriteIndeterminate(format!(
+                    "parent directory fsync failed after atomic replace of {}: {error}",
+                    path.display()
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        use std::fs::OpenOptions;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir_guard = crate::fs::windows::WindowsStableDirectory::open(&parent_path)
+            .map_err(PersistenceError::Io)?;
+        let temp_path = parent_path.join(&temp_name);
+        let target_path = parent_path.join(&target_name);
+
+        let mut temp_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .custom_flags(0x0020_0000)
+            .open(&temp_path)
+            .map_err(|error| {
+                PersistenceError::Io(format!("create Windows temp failed: {error}"))
+            })?;
+        let write_result = write_fn(&mut temp_file).and_then(|()| {
+            temp_file
+                .sync_all()
+                .map_err(|error| PersistenceError::Io(format!("Windows temp sync failed: {error}")))
+        });
+        drop(temp_file);
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(error);
+        }
+
+        // Single-step atomic replace via MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)
+        // avoids a non-atomic target-absence window between backup and swap renames.
+        let temp_str = temp_path
+            .to_str()
+            .ok_or_else(|| PersistenceError::InvalidConfig("non-UTF-8 temp path".into()))?;
+        let target_str = target_path
+            .to_str()
+            .ok_or_else(|| PersistenceError::InvalidConfig("non-UTF-8 target path".into()))?;
+        if let Err(error) = winsafe::MoveFileEx(
+            temp_str,
+            Some(target_str),
+            winsafe::co::MOVEFILE::REPLACE_EXISTING | winsafe::co::MOVEFILE::WRITE_THROUGH,
+        ) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(PersistenceError::Io(format!(
+                "Windows atomic replace failed: {error}"
+            )));
+        }
+        dir_guard
+            .revalidate()
+            .map_err(PersistenceError::WriteIndeterminate)?;
+        if options.sync_parent {
+            dir_guard
+                .sync_all()
+                .map_err(PersistenceError::WriteIndeterminate)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (parent_path, target_name, temp_name, write_fn);
+        Err(PersistenceError::UnsupportedFilesystem(
+            "atomic write is unsupported on this platform".into(),
+        ))
+    }
+}
+
+/// Atomically publishes `bytes` to `path` without replacing an existing target
+/// (exclusive sibling temp + `sync_all()` + non-replacing rename + parent `fsync`).
+///
+/// If `path` already exists (or a concurrent publisher wins the race), the temp
+/// file is unlinked and `Err(PersistenceError::AlreadyExists(_))` is returned.
+pub fn publish_bytes_no_replace(
+    path: &Path,
+    bytes: &[u8],
+    options: &AtomicWriteOptions,
+) -> Result<(), PersistenceError> {
+    let (parent_path, target_name) = split_parent_and_name(path, options.create_parents)?;
+    let temp_name = next_temp_name(&target_name);
+
+    #[cfg(unix)]
+    {
+        let dir = crate::fs::unix::UnixStableDirectory::open(&parent_path)?;
+        let mode = options.unix_mode.unwrap_or(0o600);
+        let mut temp_file = dir.create_exclusive_temp(&temp_name, mode)?;
+        let write_result = temp_file
+            .write_all(bytes)
+            .and_then(|()| temp_file.sync_all())
+            .map_err(|error| {
+                PersistenceError::Io(format!("publish temp write/sync failed: {error}"))
+            });
+        drop(temp_file);
+        if let Err(error) = write_result {
+            let _ = dir.unlink_at(&temp_name, false);
+            return Err(error);
+        }
+        let rename_res = dir.rename_no_replace_at(&temp_name, &dir, &target_name);
+        if let Err(error) = rename_res {
+            let _ = dir.unlink_at(&temp_name, false);
+            return Err(error);
+        }
+        if options.sync_parent {
+            dir.sync_all().map_err(|error| {
+                PersistenceError::WriteIndeterminate(format!(
+                    "parent directory fsync failed after publish_bytes_no_replace {}: {error}",
+                    path.display()
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::fs::OpenOptions;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let corpus_dir = crate::fs::CorpusDirectory::open(&parent_path)
+            .map_err(|error| PersistenceError::Io(error.to_string()))?;
+        let temp_path = parent_path.join(&temp_name);
+        let mut temp_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .custom_flags(0x0020_0000)
+            .open(&temp_path)
+            .map_err(|error| {
+                PersistenceError::Io(format!("create publish temp failed: {error}"))
+            })?;
+        let write_result = temp_file
+            .write_all(bytes)
+            .and_then(|()| temp_file.sync_all())
+            .map_err(|error| {
+                PersistenceError::Io(format!("publish temp write/sync failed: {error}"))
+            });
+        drop(temp_file);
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(error);
+        }
+        if let Err(error) = crate::fs::rename_no_replace(
+            &corpus_dir,
+            OsStr::new(&temp_name),
+            &corpus_dir,
+            OsStr::new(&target_name),
+        ) {
+            let _ = std::fs::remove_file(&temp_path);
+            let exists = parent_path.join(&target_name).exists();
+            if exists {
+                return Err(PersistenceError::AlreadyExists(format!(
+                    "target {} already exists",
+                    path.display()
+                )));
+            }
+            return Err(PersistenceError::Io(format!(
+                "Windows publish_bytes_no_replace failed: {error}"
+            )));
+        }
+        if options.sync_parent {
+            corpus_dir
+                .sync_all()
+                .map_err(|error| PersistenceError::WriteIndeterminate(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (parent_path, target_name, temp_name, bytes);
+        Err(PersistenceError::UnsupportedFilesystem(
+            "publish_bytes_no_replace is unsupported on this platform".into(),
+        ))
+    }
+}
+
+/// Multi-file atomic staging directory (`<final_name>.partial-<uuid>`) published
+/// with a verified 64-byte lowercase SHA-256 completion marker (`unit` or caller-specified).
+///
+/// Dropping an uncommitted `AtomicStageDir` safely cleans up the staging directory
+/// without touching `<parent>/<final_name>`.
+pub struct AtomicStageDir {
+    parent: PathBuf,
+    final_name: String,
+    stage_name: String,
+    stage_path: PathBuf,
+    committed: bool,
+}
+
+impl AtomicStageDir {
+    /// Exclusively creates `<parent>/<final_name>.partial-<uuid>` (mode `0o700` on Unix).
+    pub fn create(parent: &Path, final_name: &str) -> Result<Self, PersistenceError> {
+        if final_name.is_empty()
+            || final_name == "."
+            || final_name == ".."
+            || final_name.contains('/')
+            || final_name.contains('\\')
+            || final_name.contains('\0')
+        {
+            return Err(PersistenceError::InvalidConfig(format!(
+                "stage final_name {final_name:?} must be a single literal component"
+            )));
+        }
+
+        let stage_name = format!("{final_name}.partial-{}", uuid::Uuid::new_v4());
+
+        #[cfg(unix)]
+        let abs_parent = {
+            let abs = if parent.is_absolute() {
+                parent.to_path_buf()
+            } else {
+                std::path::absolute(parent).map_err(|error| {
+                    PersistenceError::InvalidConfig(format!(
+                        "normalize stage parent failed: {error}"
+                    ))
+                })?
+            };
+            let dir = crate::fs::unix::UnixStableDirectory::open(&abs)?;
+            let _child = dir.create_dir_private(&stage_name)?;
+            abs
+        };
+
+        #[cfg(windows)]
+        let abs_parent = {
+            let abs = crate::fs::windows_lexical_absolute(parent)
+                .map_err(PersistenceError::InvalidConfig)?;
+            let _guard = crate::fs::windows::WindowsStableDirectory::open(&abs)
+                .map_err(PersistenceError::Io)?;
+            std::fs::create_dir(abs.join(&stage_name)).map_err(|error| {
+                PersistenceError::Io(format!("create staging directory failed: {error}"))
+            })?;
+            abs
+        };
+
+        #[cfg(not(any(unix, windows)))]
+        let abs_parent: PathBuf = {
+            return Err(PersistenceError::UnsupportedFilesystem(
+                "AtomicStageDir is unsupported on this platform".into(),
+            ));
+        };
+
+        let stage_path = abs_parent.join(&stage_name);
+        Ok(Self {
+            parent: abs_parent,
+            final_name: final_name.to_owned(),
+            stage_name,
+            stage_path,
+            committed: false,
+        })
+    }
+
+    /// Returns the staging directory path where callers write member files.
+    pub fn stage_path(&self) -> &Path {
+        &self.stage_path
+    }
+
+    /// Writes the 64-byte lowercase SHA-256 `"unit"` completion marker, fsyncs
+    /// the marker and staging directory, atomically publishes
+    /// `stage_path -> <parent>/<final_name>` without replacement, and fsyncs `parent`.
+    pub fn commit_unit(mut self, sha256_hex: &str) -> Result<(), PersistenceError> {
+        const MARKER_NAME: &str = "unit";
+        if !alfars_core::ids::is_valid_sha256_hex(sha256_hex) {
+            return Err(PersistenceError::Integrity(
+                "stage completion marker must be a 64-character lowercase SHA-256 hex string"
+                    .into(),
+            ));
+        }
+
+        #[cfg(unix)]
+        {
+            let parent_dir = crate::fs::unix::UnixStableDirectory::open(&self.parent)?;
+            let stage_dir = parent_dir.open_child_dir(&self.stage_name)?;
+            let mut marker = stage_dir.create_exclusive_temp(MARKER_NAME, 0o600)?;
+            marker
+                .write_all(sha256_hex.as_bytes())
+                .and_then(|()| marker.sync_all())
+                .map_err(|error| {
+                    PersistenceError::Io(format!("stage marker write/sync failed: {error}"))
+                })?;
+            drop(marker);
+            stage_dir.sync_all()?;
+            drop(stage_dir);
+
+            parent_dir.rename_no_replace_at(&self.stage_name, &parent_dir, &self.final_name)?;
+            self.committed = true;
+            parent_dir.sync_all().map_err(|error| {
+                PersistenceError::WriteIndeterminate(format!(
+                    "parent directory fsync failed after committing stage dir {}: {error}",
+                    self.final_name
+                ))
+            })?;
+            Ok(())
+        }
+
+        #[cfg(windows)]
+        {
+            use std::ffi::OsStr;
+            use std::fs::OpenOptions;
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let parent_dir = crate::fs::CorpusDirectory::open(&self.parent)
+                .map_err(|error| PersistenceError::Io(error.to_string()))?;
+            let marker_path = self.stage_path.join(MARKER_NAME);
+            let mut marker = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .custom_flags(0x0020_0000)
+                .open(&marker_path)
+                .map_err(|error| {
+                    PersistenceError::Io(format!("stage marker create failed: {error}"))
+                })?;
+            marker
+                .write_all(sha256_hex.as_bytes())
+                .and_then(|()| marker.sync_all())
+                .map_err(|error| {
+                    PersistenceError::Io(format!("stage marker write/sync failed: {error}"))
+                })?;
+            drop(marker);
+            crate::fs::sync_directory(&self.stage_path)
+                .map_err(|error| PersistenceError::Io(error.to_string()))?;
+
+            if let Err(error) = crate::fs::rename_no_replace(
+                &parent_dir,
+                OsStr::new(&self.stage_name),
+                &parent_dir,
+                OsStr::new(&self.final_name),
+            ) {
+                if self.parent.join(&self.final_name).exists() {
+                    return Err(PersistenceError::AlreadyExists(format!(
+                        "stage destination {} already exists",
+                        self.final_name
+                    )));
+                }
+                return Err(PersistenceError::Io(format!(
+                    "Windows stage commit rename failed: {error}"
+                )));
+            }
+            self.committed = true;
+            parent_dir
+                .sync_all()
+                .map_err(|error| PersistenceError::WriteIndeterminate(error.to_string()))?;
+            Ok(())
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(PersistenceError::UnsupportedFilesystem(
+                "AtomicStageDir commit is unsupported on this platform".into(),
+            ))
+        }
+    }
+}
+
+impl Drop for AtomicStageDir {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            if let Ok(parent_dir) = crate::fs::unix::UnixStableDirectory::open(&self.parent)
+                && let Ok(stage_dir) = parent_dir.open_child_dir(&self.stage_name)
+            {
+                let _ = remove_flat_stage_dir_unix(&parent_dir, &stage_dir, &self.stage_name);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = remove_flat_stage_dir_windows(&self.stage_path);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn remove_flat_stage_dir_unix(
+    parent_dir: &crate::fs::unix::UnixStableDirectory,
+    stage_dir: &crate::fs::unix::UnixStableDirectory,
+    stage_name: &str,
+) -> Result<(), PersistenceError> {
+    let children = stage_dir.read_dir_entries()?;
+    for child in &children {
+        let meta = stage_dir.stat_nofollow(child)?;
+        if !meta.is_file || meta.nlink != 1 {
+            return Err(PersistenceError::Integrity(format!(
+                "staging directory {stage_name:?} contains non-regular or hard-linked child {child:?}"
+            )));
+        }
+    }
+    for child in &children {
+        stage_dir.unlink_at(child, false)?;
+    }
+    parent_dir.unlink_at(stage_name, true)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn remove_flat_stage_dir_windows(stage_path: &Path) -> Result<(), PersistenceError> {
+    let entries = std::fs::read_dir(stage_path)
+        .map_err(|error| PersistenceError::Io(format!("read staging dir failed: {error}")))?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry
+            .map_err(|error| PersistenceError::Io(format!("read staging entry failed: {error}")))?;
+        let meta = std::fs::symlink_metadata(entry.path())
+            .map_err(|error| PersistenceError::Io(format!("stat staging child failed: {error}")))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(PersistenceError::Integrity(
+                "staging directory contains symlink or non-regular child".into(),
+            ));
+        }
+        names.push(entry.path());
+    }
+    for child in names {
+        std::fs::remove_file(&child).map_err(|error| {
+            PersistenceError::Io(format!("remove staging child failed: {error}"))
+        })?;
+    }
+    std::fs::remove_dir(stage_path)
+        .map_err(|error| PersistenceError::Io(format!("remove staging dir failed: {error}")))?;
+    Ok(())
+}
+
+/// Internal two-phase no-follow cleanup for a closed staging directory holding
+/// exclusively regular temp files matching `prefix`..`suffix` (used by `crate::blob`).
+pub(crate) fn cleanup_closed_temp_files_nofollow(
+    root: &Path,
+    prefix: &str,
+    suffix: &str,
+    max_entries: usize,
+) -> Result<(), PersistenceError> {
+    let matches_pattern = |name: &str| {
+        name.len() >= prefix.len().saturating_add(suffix.len())
+            && name.starts_with(prefix)
+            && name.ends_with(suffix)
+    };
+
+    #[cfg(unix)]
+    {
+        let dir = crate::fs::unix::UnixStableDirectory::open(root)?;
+        let entries = dir.read_dir_entries()?;
+        if entries.len() > max_entries {
+            return Err(PersistenceError::LimitExceeded(format!(
+                "stale cleanup directory entry count {} exceeds limit {max_entries}",
+                entries.len()
+            )));
+        }
+        // Phase 1: Validate every entry before first unlink.
+        for name in &entries {
+            if !matches_pattern(name) {
+                return Err(PersistenceError::Integrity(format!(
+                    "unexpected foreign entry {name:?} in closed staging directory"
+                )));
+            }
+            let meta = dir.stat_nofollow(name)?;
+            if meta.is_symlink || !meta.is_file || meta.nlink != 1 {
+                return Err(PersistenceError::Integrity(format!(
+                    "stale cleanup refused non-regular, symlink, or hard-linked entry {name:?}"
+                )));
+            }
+        }
+        // Phase 2: Descriptor-relative unlinks + parent fsync.
+        for name in &entries {
+            dir.unlink_at(name, false)?;
+        }
+        if !entries.is_empty() {
+            dir.sync_all()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        let abs_root =
+            crate::fs::windows_lexical_absolute(root).map_err(PersistenceError::InvalidConfig)?;
+        let dir_guard = crate::fs::windows::WindowsStableDirectory::open(&abs_root)
+            .map_err(PersistenceError::Io)?;
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(&abs_root)
+            .map_err(|error| PersistenceError::Io(format!("read_dir failed: {error}")))?
+        {
+            let entry = entry
+                .map_err(|error| PersistenceError::Io(format!("read_dir entry failed: {error}")))?;
+            let name = entry
+                .file_name()
+                .to_str()
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| {
+                    PersistenceError::Integrity("directory contains non-UTF-8 entry".into())
+                })?;
+            names.push(name);
+        }
+        names.sort_unstable();
+        if names.len() > max_entries {
+            return Err(PersistenceError::LimitExceeded(format!(
+                "stale cleanup entry count {} exceeds limit {max_entries}",
+                names.len()
+            )));
+        }
+        let mut paths = Vec::with_capacity(names.len());
+        for name in &names {
+            if !matches_pattern(name) {
+                return Err(PersistenceError::Integrity(format!(
+                    "unexpected foreign entry {name:?} in closed staging directory"
+                )));
+            }
+            let full = abs_root.join(name);
+            let meta = std::fs::symlink_metadata(&full).map_err(|error| {
+                PersistenceError::Io(format!("symlink_metadata failed: {error}"))
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(PersistenceError::Integrity(format!(
+                    "stale cleanup refused symlink/reparse or non-file entry {name:?}"
+                )));
+            }
+            paths.push(full);
+        }
+        for path in &paths {
+            std::fs::remove_file(path).map_err(|error| {
+                PersistenceError::Io(format!("remove stale file failed: {error}"))
+            })?;
+        }
+        dir_guard
+            .revalidate()
+            .map_err(PersistenceError::Integrity)?;
+        if !paths.is_empty() {
+            dir_guard.sync_all().map_err(PersistenceError::Io)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (root, matches_pattern, max_entries);
+        Err(PersistenceError::UnsupportedFilesystem(
+            "stale cleanup is unsupported on this platform".into(),
+        ))
+    }
+}
+
+/// Safely removes a single crash-residual entry `name` relative to an
+/// already-anchored Unix directory file descriptor without following symlinks.
+///
+/// - Missing entry: returns `Ok(false)`.
+/// - Single-link regular file: unlinks via `unlinkat` and returns `Ok(true)`.
+/// - Symlink: unlinks the link entry itself when `allow_symlink == true`, or
+///   fails closed with `PersistenceError::Integrity` otherwise.
+/// - Hard-linked regular file (`nlink != 1`) or non-regular/non-symlink type:
+///   fails closed with `PersistenceError::Integrity`.
+#[cfg(unix)]
+pub fn remove_stale_file_at_fd(
+    dir_fd: std::os::fd::BorrowedFd<'_>,
+    name: &str,
+    allow_symlink: bool,
+) -> Result<bool, PersistenceError> {
+    crate::fs::unix::unlink_stale_entry_at_fd(dir_fd, name, allow_symlink)
+}
+
+#[cfg(unix)]
+fn inspect_closed_staging_dir_unix<FFile>(
+    root_dir: &crate::fs::unix::UnixStableDirectory,
+    dir_name: &str,
+    validate_file_name: &FFile,
+) -> Result<Vec<String>, PersistenceError>
+where
+    FFile: Fn(&str) -> Result<(), PersistenceError>,
+{
+    let meta = root_dir.stat_nofollow(dir_name)?;
+    if !meta.is_dir {
+        return Err(PersistenceError::Integrity(format!(
+            "staging entry {dir_name:?} is not a direct directory"
+        )));
+    }
+    let child_dir = root_dir.open_child_dir(dir_name)?;
+    let entries = child_dir.read_dir_entries()?;
+    let mut files = Vec::with_capacity(entries.len());
+    for file_name in entries {
+        validate_file_name(&file_name)?;
+        let fmeta = child_dir.stat_nofollow(&file_name)?;
+        if !fmeta.is_file || fmeta.nlink != 1 {
+            return Err(PersistenceError::Integrity(format!(
+                "staging file {file_name:?} is not a single-link regular file"
+            )));
+        }
+        files.push(file_name);
+    }
+    Ok(files)
+}
+
+/// Two-phase, no-follow reclamation of closed-shape flat staging directories
+/// under `root` (or a single named child when `only_dir` is `Some`).
+///
+/// Callers supply domain-neutral or caller-owned naming predicates
+/// (`validate_dir_name`, `validate_file_name`). Phase 1 validates every targeted
+/// directory and child file (rejecting symlinks, non-regular entries, hard links,
+/// and foreign names) **before** the first unlink. Phase 2 revalidates and removes
+/// each child file and empty directory, then `fsync`s `root`.
+pub fn cleanup_closed_staging_dirs_nofollow<FDir, FFile>(
+    root: &Path,
+    only_dir: Option<&str>,
+    validate_dir_name: FDir,
+    validate_file_name: FFile,
+) -> Result<(), PersistenceError>
+where
+    FDir: Fn(&str) -> Result<(), PersistenceError>,
+    FFile: Fn(&str) -> Result<(), PersistenceError>,
+{
+    #[cfg(unix)]
+    {
+        let abs_root = if root.is_absolute() {
+            root.to_path_buf()
+        } else {
+            std::path::absolute(root).map_err(|error| {
+                PersistenceError::InvalidConfig(format!(
+                    "normalize staging cleanup root failed: {error}"
+                ))
+            })?
+        };
+        let root_dir = crate::fs::unix::UnixStableDirectory::open(&abs_root)?;
+        let targets = if let Some(dir_name) = only_dir {
+            validate_dir_name(dir_name)?;
+            match inspect_closed_staging_dir_unix(&root_dir, dir_name, &validate_file_name) {
+                Ok(files) => vec![(dir_name.to_owned(), files)],
+                Err(PersistenceError::NotFound) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        } else {
+            let names = root_dir.read_dir_entries()?;
+            let mut targets = Vec::with_capacity(names.len());
+            for name in names {
+                validate_dir_name(&name)?;
+                let files = inspect_closed_staging_dir_unix(&root_dir, &name, &validate_file_name)?;
+                targets.push((name, files));
+            }
+            targets
+        };
+
+        for (dir_name, expected_files) in targets {
+            let actual_files =
+                inspect_closed_staging_dir_unix(&root_dir, &dir_name, &validate_file_name)?;
+            if actual_files != expected_files {
+                return Err(PersistenceError::Integrity(format!(
+                    "staging directory {dir_name:?} changed after closed-shape validation"
+                )));
+            }
+            let child_dir = root_dir.open_child_dir(&dir_name)?;
+            for file_name in expected_files {
+                let fmeta = child_dir.stat_nofollow(&file_name)?;
+                if !fmeta.is_file || fmeta.nlink != 1 {
+                    return Err(PersistenceError::Integrity(format!(
+                        "staging file {file_name:?} is not a single-link regular file"
+                    )));
+                }
+                child_dir.unlink_at(&file_name, false)?;
+            }
+            child_dir.sync_all()?;
+            drop(child_dir);
+            root_dir.unlink_at(&dir_name, true)?;
+        }
+        root_dir.sync_all()?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        let abs_root =
+            crate::fs::windows_lexical_absolute(root).map_err(PersistenceError::InvalidConfig)?;
+        let root_guard = crate::fs::windows::WindowsStableDirectory::open(&abs_root)
+            .map_err(PersistenceError::Io)?;
+        if let Some(dir_name) = only_dir {
+            validate_dir_name(dir_name)?;
+        }
+        let mut attempts = Vec::new();
+        for entry in std::fs::read_dir(&abs_root)
+            .map_err(|error| PersistenceError::Io(format!("read staging root failed: {error}")))?
+        {
+            let entry = entry.map_err(|error| {
+                PersistenceError::Io(format!("read staging root entry failed: {error}"))
+            })?;
+            let name = entry.file_name().into_string().map_err(|_| {
+                PersistenceError::Integrity("non-UTF-8 staging directory name".into())
+            })?;
+            if only_dir.is_some_and(|only| only != name.as_str()) {
+                continue;
+            }
+            validate_dir_name(&name)?;
+            let dir_path = entry.path();
+            let guard = crate::fs::windows::WindowsStableDirectory::open(&dir_path)
+                .map_err(PersistenceError::Io)?;
+            let mut files = Vec::new();
+            for file in std::fs::read_dir(&dir_path).map_err(|error| {
+                PersistenceError::Io(format!("read staging directory failed: {error}"))
+            })? {
+                let file = file.map_err(|error| {
+                    PersistenceError::Io(format!("read staging child entry failed: {error}"))
+                })?;
+                let file_name = file.file_name();
+                let file_name_str = file_name.to_str().ok_or_else(|| {
+                    PersistenceError::Integrity("non-UTF-8 staging file name".into())
+                })?;
+                validate_file_name(file_name_str)?;
+                let file_path = file.path();
+                let held = crate::fs::windows::WindowsStableFile::open_deletable_reader(&file_path)
+                    .map_err(|error| PersistenceError::Io(error.to_string()))?;
+                files.push((file_path, held));
+            }
+            attempts.push((dir_path, guard, files));
+        }
+
+        for (dir_path, guard, files) in attempts {
+            for (file_path, held) in files {
+                std::fs::remove_file(&file_path).map_err(|error| {
+                    PersistenceError::Io(format!("remove staging file failed: {error}"))
+                })?;
+                drop(held);
+            }
+            guard.sync_all().map_err(PersistenceError::Io)?;
+            drop(guard);
+            std::fs::remove_dir(&dir_path).map_err(|error| {
+                PersistenceError::Io(format!("remove staging directory failed: {error}"))
+            })?;
+        }
+        root_guard.sync_all().map_err(PersistenceError::Io)?;
+        Ok(())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (root, only_dir, validate_dir_name, validate_file_name);
+        Err(PersistenceError::UnsupportedFilesystem(
+            "closed staging cleanup is unsupported on this platform".into(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+
+    #[test]
+    fn write_bytes_atomic_replaces_and_rolls_back_on_closure_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("state.bin");
+        let opts = AtomicWriteOptions::default();
+
+        write_bytes_atomic(&target, b"version-1", &opts).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"version-1");
+
+        // Failing closure leaves prior content intact and leaves zero temp files.
+        let err = write_with_atomic(&target, &opts, |file| {
+            file.write_all(b"partial-corrupt").unwrap();
+            Err(PersistenceError::Io("injected failure".into()))
+        });
+        assert!(matches!(err, Err(PersistenceError::Io(_))));
+        assert_eq!(std::fs::read(&target).unwrap(), b"version-1");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+
+        // Replacement succeeds atomically.
+        write_bytes_atomic(&target, b"version-2-longer", &opts).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"version-2-longer");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn publish_bytes_no_replace_rejects_existing_and_cleans_temp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("immutable.bin");
+        let opts = AtomicWriteOptions::default();
+
+        publish_bytes_no_replace(&target, b"first-winner", &opts).unwrap();
+        assert!(matches!(
+            publish_bytes_no_replace(&target, b"second-loser", &opts),
+            Err(PersistenceError::AlreadyExists(_))
+        ));
+        assert_eq!(std::fs::read(&target).unwrap(), b"first-winner");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn atomic_stage_dir_commits_with_marker_and_cleans_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Uncommitted drop cleans up staging dir safely.
+        let uncommitted_path;
+        {
+            let stage = AtomicStageDir::create(tmp.path(), "unit_a").unwrap();
+            uncommitted_path = stage.stage_path().to_path_buf();
+            std::fs::write(uncommitted_path.join("payload.bin"), b"draft").unwrap();
+            assert!(uncommitted_path.is_dir());
+        }
+        assert!(!uncommitted_path.exists());
+        assert!(!tmp.path().join("unit_a").exists());
+
+        // Invalid hex marker fails closed and drops staging dir.
+        let bad_stage = AtomicStageDir::create(tmp.path(), "unit_b").unwrap();
+        assert!(matches!(
+            bad_stage.commit_unit("not-a-sha256"),
+            Err(PersistenceError::Integrity(_))
+        ));
+        assert!(!tmp.path().join("unit_b").exists());
+
+        // Valid commit atomically publishes directory + 64B marker.
+        let stage = AtomicStageDir::create(tmp.path(), "unit_c").unwrap();
+        std::fs::write(stage.stage_path().join("data.bin"), b"final-payload").unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"final-payload"));
+        stage.commit_unit(&digest).unwrap();
+
+        let published = tmp.path().join("unit_c");
+        assert!(published.is_dir());
+        assert_eq!(
+            std::fs::read(published.join("data.bin")).unwrap(),
+            b"final-payload"
+        );
+        assert_eq!(
+            std::fs::read_to_string(published.join("unit")).unwrap(),
+            digest
+        );
+
+        // Second commit to same final_name fails with AlreadyExists.
+        let dup_stage = AtomicStageDir::create(tmp.path(), "unit_c").unwrap();
+        assert!(matches!(
+            dup_stage.commit_unit(&digest),
+            Err(PersistenceError::AlreadyExists(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closed_temp_files_cleanup_refuses_foreign_symlinks_and_hardlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("live.bin");
+        std::fs::write(&target, b"keep-me").unwrap();
+
+        let staging = tmp.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(staging.join(".blob.1.tmp"), b"12345").unwrap();
+
+        cleanup_closed_temp_files_nofollow(&staging, ".blob.", ".tmp", 64).unwrap();
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+
+        // Hard-linked stale file aborts in Phase 1 with ZERO unlinks.
+        let stale_a = staging.join(".blob.good.tmp");
+        let stale_hl = staging.join(".blob.hl.tmp");
+        std::fs::write(&stale_a, b"ok").unwrap();
+        std::fs::hard_link(&target, &stale_hl).unwrap();
+        assert!(matches!(
+            cleanup_closed_temp_files_nofollow(&staging, ".blob.", ".tmp", 64),
+            Err(PersistenceError::Integrity(_))
+        ));
+        assert!(stale_a.exists());
+        std::fs::remove_file(&stale_hl).unwrap();
+
+        // Symlink stale entry aborts in Phase 1 with ZERO unlinks.
+        let stale_sym = staging.join(".blob.sym.tmp");
+        symlink(&target, &stale_sym).unwrap();
+        assert!(matches!(
+            cleanup_closed_temp_files_nofollow(&staging, ".blob.", ".tmp", 64),
+            Err(PersistenceError::Integrity(_))
+        ));
+        assert!(stale_a.exists());
+        std::fs::remove_file(&stale_sym).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closed_staging_dirs_and_fd_stale_file_cleanup_enforce_two_phase_nofollow() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = crate::fs::unix::UnixStableDirectory::open(tmp.path()).unwrap();
+
+        // remove_stale_file_at_fd: absent -> false, regular -> true, symlink allowed -> true, hardlink -> Integrity.
+        assert!(!remove_stale_file_at_fd(dir.as_fd(), ".head.tmp", true).unwrap());
+        std::fs::write(tmp.path().join(".head.tmp"), b"draft").unwrap();
+        assert!(remove_stale_file_at_fd(dir.as_fd(), ".head.tmp", true).unwrap());
+        assert!(!tmp.path().join(".head.tmp").exists());
+
+        let live = tmp.path().join("live.meta");
+        std::fs::write(&live, b"live").unwrap();
+        symlink(&live, tmp.path().join(".head.tmp")).unwrap();
+        assert!(matches!(
+            remove_stale_file_at_fd(dir.as_fd(), ".head.tmp", false),
+            Err(PersistenceError::Integrity(_))
+        ));
+        assert!(remove_stale_file_at_fd(dir.as_fd(), ".head.tmp", true).unwrap());
+        assert!(live.exists());
+
+        std::fs::hard_link(&live, tmp.path().join(".head.tmp")).unwrap();
+        assert!(matches!(
+            remove_stale_file_at_fd(dir.as_fd(), ".head.tmp", true),
+            Err(PersistenceError::Integrity(_))
+        ));
+        std::fs::remove_file(tmp.path().join(".head.tmp")).unwrap();
+
+        // cleanup_closed_staging_dirs_nofollow: validates all before first unlink.
+        let staging_root = tmp.path().join("staging");
+        std::fs::create_dir(&staging_root).unwrap();
+        let good = staging_root.join("attempt-1");
+        let bad = staging_root.join("attempt-2");
+        std::fs::create_dir(&good).unwrap();
+        std::fs::create_dir(&bad).unwrap();
+        std::fs::write(good.join("part.run"), b"1234").unwrap();
+        std::fs::write(bad.join("foreign.bin"), b"5678").unwrap();
+
+        let validate_dir = |name: &str| {
+            if name.starts_with("attempt-") {
+                Ok(())
+            } else {
+                Err(PersistenceError::Integrity("foreign dir".into()))
+            }
+        };
+        let validate_file = |name: &str| {
+            if name.ends_with(".run") {
+                Ok(())
+            } else {
+                Err(PersistenceError::Integrity("foreign file".into()))
+            }
+        };
+
+        // Foreign file in attempt-2 aborts Phase 1 leaving attempt-1 completely untouched.
+        assert!(matches!(
+            cleanup_closed_staging_dirs_nofollow(&staging_root, None, validate_dir, validate_file),
+            Err(PersistenceError::Integrity(_))
+        ));
+        assert!(good.join("part.run").exists());
+
+        // Single-target cleanup succeeds for attempt-1 and leaves attempt-2 alone.
+        cleanup_closed_staging_dirs_nofollow(
+            &staging_root,
+            Some("attempt-1"),
+            validate_dir,
+            validate_file,
+        )
+        .unwrap();
+        assert!(!good.exists());
+        assert!(bad.exists());
+
+        // Absent single target is a no-op.
+        cleanup_closed_staging_dirs_nofollow(
+            &staging_root,
+            Some("attempt-999"),
+            validate_dir,
+            validate_file,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn exclusive_lock_enforces_contention_unlock_and_drop_release() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock_path = tmp.path().join("writer.lock");
+
+        let ex = ExclusiveFileLock::try_acquire(&lock_path).unwrap();
+        assert_eq!(ex.path(), lock_path);
+        assert!(matches!(
+            ExclusiveFileLock::try_acquire(&lock_path),
+            Err(PersistenceError::Busy(_))
+        ));
+
+        ex.unlock().unwrap();
+
+        let ex2 = ExclusiveFileLock::try_acquire(&lock_path).unwrap();
+        assert!(matches!(
+            ExclusiveFileLock::try_acquire(&lock_path),
+            Err(PersistenceError::Busy(_))
+        ));
+        drop(ex2);
+
+        let ex3 = ExclusiveFileLock::try_acquire(&lock_path).unwrap();
+        ex3.unlock().unwrap();
+    }
+}

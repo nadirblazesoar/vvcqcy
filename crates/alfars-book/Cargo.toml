@@ -1,0 +1,23 @@
+[package]
+name = "alfars-book"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Single-sleeve portfolio optimizer with Clarabel conic QP, exact KKT, Spinu ERC, and constraint projection for alfa.rs."
+keywords = ["quantitative-finance", "portfolio", "optimization", "clarabel", "risk-parity"]
+categories = ["finance", "mathematics", "algorithms"]
+
+[dependencies]
+alfars-contracts.workspace = true
+alfars-core.workspace = true
+alfars-risk.workspace = true
+amd.workspace = true
+clarabel.workspace = true
+serde.workspace = true
+so-linalg.workspace = true
+
+[lints]
+workspace = true

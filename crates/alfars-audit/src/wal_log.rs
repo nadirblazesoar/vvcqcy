@@ -1,0 +1,347 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+//! Durable physical WAL-backed audit trail (ADR-009 Stage 3b, ADR-017).
+//!
+//! Strict Three-Plane Separation:
+//! - **L3 Business (`alfars-audit::wal_log`)**: Encodes and decodes versioned
+//!   [`SignedAuditEvent`] envelopes via L0a `alfars_core::codec::canonical_json`
+//!   and `alfars_core::codec::json`, enforcing business audit invariants
+//!   (non-empty canonical actor, contiguous `EventId` / `prev` chain linkage,
+//!   signed-event enforcement, and payload validation).
+//! - **L1 Physical (`alfars_persistence::wal::WalStore`)**: Owns 100% of disk
+//!   durability, exclusive file locking, binary framing, SHA-256 hash chaining,
+//!   torn-tail crash recovery, and fail-closed interior tamper detection.
+//!   This module performs zero direct `std::fs` operations and zero frame coding.
+
+use std::fmt;
+use std::path::PathBuf;
+
+use alfars_core::codec::canonical_json::canonical_json_to_vec_bounded;
+use alfars_core::codec::json::{JsonLimits, deserialize_json_bounded};
+use alfars_persistence::PersistenceError;
+use alfars_persistence::wal::{
+    WalConfig, WalOffset, WalOpenMode, WalRecord, WalRecoveryReport, WalSeq, WalStats, WalStore,
+    WalSyncPolicy,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::event::{EventId, SignedAuditEvent, validate_actor, validate_payload};
+
+/// Wire format version for canonical JSON audit WAL envelopes.
+pub const AUDIT_WAL_FORMAT_VERSION: u16 = 1;
+
+/// Default maximum encoded byte size of a single audit WAL frame payload (1 MiB).
+pub const DEFAULT_AUDIT_MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Default maximum total WAL file size (64 MiB).
+pub const DEFAULT_AUDIT_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Default maximum JSON nesting depth enforced on audit frame decode.
+pub const DEFAULT_AUDIT_MAX_JSON_DEPTH: usize = JsonLimits::DEFAULT_MAX_DEPTH;
+
+/// Configuration for opening a physical [`AuditWalLog`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditWalConfig {
+    /// Physical L1 WAL configuration (path, open/recovery mode, sync policy, bounds).
+    pub wal: WalConfig,
+    /// Maximum JSON nesting depth permitted when decoding audit envelopes.
+    pub max_json_depth: usize,
+}
+
+impl AuditWalConfig {
+    /// Wraps a caller-specified [`WalConfig`] with default JSON depth protection.
+    #[must_use]
+    pub const fn new(wal: WalConfig) -> Self {
+        Self {
+            wal,
+            max_json_depth: DEFAULT_AUDIT_MAX_JSON_DEPTH,
+        }
+    }
+
+    /// Builds a standard durable audit WAL configuration (`EveryWrite`, `0o600`,
+    /// 1 MiB max frame payload, 64 MiB max file size).
+    #[must_use]
+    pub fn for_path(path: PathBuf, open_mode: WalOpenMode) -> Self {
+        Self {
+            wal: WalConfig {
+                path,
+                open_mode,
+                sync_policy: WalSyncPolicy::EveryWrite,
+                max_frame_payload_bytes: DEFAULT_AUDIT_MAX_FRAME_BYTES,
+                max_file_bytes: DEFAULT_AUDIT_MAX_FILE_BYTES,
+                unix_mode: 0o600,
+            },
+            max_json_depth: DEFAULT_AUDIT_MAX_JSON_DEPTH,
+        }
+    }
+}
+
+/// Errors produced by [`AuditWalLog`], preserving physical L1 errors distinctly
+/// from L3 canonical codec and business audit invariant errors.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AuditWalError {
+    /// Underlying L1 physical WAL error (`WalCorruption`, `Busy`, `Io`, `ReadOnlyViolation`, etc.).
+    Persistence(PersistenceError),
+    /// Canonical JSON encoding or bounded decoding error.
+    Codec(String),
+    /// Business audit invariant violation (e.g. broken `prev` link, invalid payload, bad version).
+    AuditInvariant(String),
+}
+
+impl fmt::Display for AuditWalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Persistence(err) => write!(f, "audit WAL persistence error: {err}"),
+            Self::Codec(msg) => write!(f, "audit WAL codec error: {msg}"),
+            Self::AuditInvariant(msg) => write!(f, "audit WAL invariant violation: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for AuditWalError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Persistence(err) => Some(err),
+            Self::Codec(_) | Self::AuditInvariant(_) => None,
+        }
+    }
+}
+
+impl From<PersistenceError> for AuditWalError {
+    fn from(err: PersistenceError) -> Self {
+        Self::Persistence(err)
+    }
+}
+
+/// One durably persisted, cryptographically hash-chained audit record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditWalRecord {
+    /// Monotonic 0-based physical WAL frame sequence number.
+    pub seq: WalSeq,
+    /// Physical byte offset of the frame header in the WAL file.
+    pub offset: WalOffset,
+    /// SHA-256 hash of the preceding frame (`[0u8; 32]` for genesis frame 0).
+    pub prev_hash: [u8; 32],
+    /// Domain-separated SHA-256 hash of this frame computed by L1 `WalStore`.
+    pub frame_hash: [u8; 32],
+    /// Decoded signed business audit event.
+    pub event: SignedAuditEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditWalEnvelope {
+    format_version: u16,
+    event: SignedAuditEvent,
+}
+
+fn validate_event_invariants(
+    event: &SignedAuditEvent,
+    expected_seq: u64,
+    expected_prev: Option<EventId>,
+) -> Result<(), AuditWalError> {
+    validate_actor(&event.actor).map_err(|_| {
+        AuditWalError::AuditInvariant("audit event actor must be non-empty canonical UTF-8".into())
+    })?;
+    let expected_id = EventId(expected_seq);
+    if event.event_id != expected_id {
+        return Err(AuditWalError::AuditInvariant(format!(
+            "audit event_id discontinuity: expected {}, found {}",
+            expected_id.0, event.event_id.0
+        )));
+    }
+    if event.prev != expected_prev {
+        return Err(AuditWalError::AuditInvariant(format!(
+            "audit event prev linkage mismatch at event {}: expected {:?}, found {:?}",
+            event.event_id.0, expected_prev, event.prev
+        )));
+    }
+    validate_payload(&event.payload)
+        .map_err(|_| AuditWalError::AuditInvariant("invalid audit event payload".into()))?;
+    Ok(())
+}
+
+fn encode_event(
+    event: &SignedAuditEvent,
+    max_frame_payload_bytes: usize,
+) -> Result<Vec<u8>, AuditWalError> {
+    let envelope = AuditWalEnvelope {
+        format_version: AUDIT_WAL_FORMAT_VERSION,
+        event: event.clone(),
+    };
+    canonical_json_to_vec_bounded(&envelope, max_frame_payload_bytes)
+        .map_err(|err| AuditWalError::Codec(format!("canonical JSON encode failed: {err}")))
+}
+
+fn decode_frame(
+    record: WalRecord,
+    limits: JsonLimits,
+    expected_prev: Option<EventId>,
+) -> Result<AuditWalRecord, AuditWalError> {
+    let envelope: AuditWalEnvelope = deserialize_json_bounded(&record.payload, limits)
+        .map_err(|err| AuditWalError::Codec(format!("canonical JSON decode failed: {err}")))?;
+    if envelope.format_version != AUDIT_WAL_FORMAT_VERSION {
+        return Err(AuditWalError::AuditInvariant(format!(
+            "unsupported audit WAL envelope format_version {}",
+            envelope.format_version
+        )));
+    }
+    validate_event_invariants(&envelope.event, record.seq.0, expected_prev)?;
+    Ok(AuditWalRecord {
+        seq: record.seq,
+        offset: record.offset,
+        prev_hash: record.prev_hash,
+        frame_hash: record.frame_hash,
+        event: envelope.event,
+    })
+}
+
+/// Append-only, hash-chained durable audit log backed by L1 [`WalStore`].
+pub struct AuditWalLog {
+    wal: WalStore,
+    max_frame_payload_bytes: usize,
+    max_json_depth: usize,
+    last_event_id: Option<EventId>,
+    next_event_id: u64,
+}
+
+impl AuditWalLog {
+    /// Opens (or initializes in RW mode) a physical audit WAL, delegates full
+    /// cryptographic chain verification and tail-recovery policy to L1 [`WalStore`],
+    /// and validates logical audit event invariants across all committed records.
+    pub fn open(config: AuditWalConfig) -> Result<(Self, WalRecoveryReport), AuditWalError> {
+        let (log, report, _) = Self::open_and_replay(config)?;
+        Ok((log, report))
+    }
+
+    /// Single-pass open + full logical replay used by [`crate::AuditEngine::with_wal`]
+    /// so WAL-backed engine construction never scans the physical file twice.
+    pub(crate) fn open_and_replay(
+        config: AuditWalConfig,
+    ) -> Result<(Self, WalRecoveryReport, Vec<AuditWalRecord>), AuditWalError> {
+        if config.max_json_depth == 0 {
+            return Err(AuditWalError::AuditInvariant(
+                "AuditWalConfig::max_json_depth must be >= 1".into(),
+            ));
+        }
+        let max_frame_payload_bytes = config.wal.max_frame_payload_bytes;
+        let max_json_depth = config.max_json_depth;
+        let (wal, report) = WalStore::open(config.wal)?;
+
+        let mut log = Self {
+            wal,
+            max_frame_payload_bytes,
+            max_json_depth,
+            last_event_id: None,
+            next_event_id: 0,
+        };
+
+        let replayed = if report.valid_frames > 0 {
+            let records = log.validate_entire_logical_chain(report.valid_frames)?;
+            if let Some(last) = records.last() {
+                log.last_event_id = Some(last.event.event_id);
+                log.next_event_id = last.event.event_id.0.checked_add(1).ok_or_else(|| {
+                    AuditWalError::AuditInvariant("audit event_id counter overflow".into())
+                })?;
+            }
+            records
+        } else {
+            Vec::new()
+        };
+
+        Ok((log, report, replayed))
+    }
+
+    /// Appends a pre-signed [`SignedAuditEvent`] to the durable WAL after
+    /// verifying actor, payload invariants, `event_id` contiguity, and `prev` chain linkage.
+    pub fn append_signed(
+        &mut self,
+        event: &SignedAuditEvent,
+    ) -> Result<AuditWalRecord, AuditWalError> {
+        validate_event_invariants(event, self.next_event_id, self.last_event_id)?;
+        let encoded = encode_event(event, self.max_frame_payload_bytes)?;
+        let wal_record = self.wal.append(&encoded)?;
+        self.last_event_id = Some(event.event_id);
+        self.next_event_id = self
+            .next_event_id
+            .checked_add(1)
+            .ok_or_else(|| AuditWalError::AuditInvariant("audit event_id overflow".into()))?;
+        Ok(AuditWalRecord {
+            seq: wal_record.seq,
+            offset: wal_record.offset,
+            prev_hash: wal_record.prev_hash,
+            frame_hash: wal_record.frame_hash,
+            event: event.clone(),
+        })
+    }
+
+    /// Replays every committed audit event from genesis (`WalSeq(0)`), verifying
+    /// both L1 cryptographic framing and L3 audit chain invariants.
+    pub fn replay_all(&self) -> Result<Vec<AuditWalRecord>, AuditWalError> {
+        let expected_frames = self.wal.stats().frame_count;
+        self.validate_entire_logical_chain(expected_frames)
+    }
+
+    /// Re-verifies the entire physical SHA-256 WAL hash chain (strict mode,
+    /// fail-closed on any corruption or torn tail) AND logical audit chain invariants.
+    pub fn verify_chain(&self) -> Result<WalRecoveryReport, AuditWalError> {
+        let report = self.wal.verify_chain()?;
+        let _ = self.validate_entire_logical_chain(report.valid_frames)?;
+        Ok(report)
+    }
+
+    /// Returns current physical WAL telemetry.
+    #[must_use]
+    pub fn stats(&self) -> WalStats {
+        self.wal.stats()
+    }
+
+    /// Crate-internal next expected `EventId` used by [`crate::AuditEngine::with_wal`].
+    #[must_use]
+    pub(crate) const fn next_event_id(&self) -> EventId {
+        EventId(self.next_event_id)
+    }
+
+    fn json_limits(&self) -> JsonLimits {
+        JsonLimits::new(self.max_frame_payload_bytes, self.max_json_depth)
+    }
+
+    fn validate_entire_logical_chain(
+        &self,
+        expected_frames: u64,
+    ) -> Result<Vec<AuditWalRecord>, AuditWalError> {
+        if expected_frames == 0 {
+            return Ok(Vec::new());
+        }
+        let max_records = usize::try_from(expected_frames).map_err(|_| {
+            AuditWalError::AuditInvariant("WAL frame count exceeds platform usize".into())
+        })?;
+        let max_bytes = usize::try_from(self.wal.stats().file_bytes).unwrap_or(usize::MAX);
+        let raw_records = self.wal.replay_from(WalSeq(0), max_records, max_bytes)?;
+        if raw_records.len() != max_records {
+            return Err(AuditWalError::AuditInvariant(format!(
+                "audit WAL replay returned {} records, expected {max_records}",
+                raw_records.len()
+            )));
+        }
+
+        let limits = self.json_limits();
+        let mut out = Vec::new();
+        out.try_reserve_exact(raw_records.len())
+            .map_err(|_| AuditWalError::Codec("failed to reserve audit replay output".into()))?;
+        let mut expected_prev: Option<EventId> = None;
+        for (idx, rec) in raw_records.into_iter().enumerate() {
+            let expected_seq = u64::try_from(idx)
+                .map_err(|_| AuditWalError::AuditInvariant("audit replay index overflow".into()))?;
+            if rec.seq.0 != expected_seq {
+                return Err(AuditWalError::AuditInvariant(format!(
+                    "audit WAL sequence gap: expected {expected_seq}, found {}",
+                    rec.seq.0
+                )));
+            }
+            let decoded = decode_frame(rec, limits, expected_prev)?;
+            expected_prev = Some(decoded.event.event_id);
+            out.push(decoded);
+        }
+        Ok(out)
+    }
+}

@@ -1,0 +1,136 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+# Workspace policy guard configuration for `tools/check_policy.py`.
+# Standard checks (fmt, clippy, cargo-deny, ruff, pytest) run directly via justfile & CI.
+# This file covers only workspace-specific invariants that standard tools do not enforce.
+
+[architecture]
+no_build_rs = ["alfars-core", "alfars-contracts", "alfars-finmath"]
+zero_workspace_deps = ["alfars-core", "alfars-finmath"]
+unidirectional_pipelines = [
+    ["alfars-core", "alfars-contracts"],
+    ["alfars-risk", "alfars-book", "alfars-portfolio", "alfars-executor"],
+]
+independent_siblings = [
+    ["alfars-data", "alfars-persistence"],
+]
+
+[architecture.layers]
+alfars-core = 0
+alfars-contracts = 0
+alfars-finmath = 0
+alfars-data = 1
+alfars-persistence = 1
+alfars-expr = 2
+alfars-risk = 2
+alfars-strat = 2
+alfars-book = 2
+alfars-portfolio = 2
+alfars-executor = 2
+alfars-diag = 2
+alfars-audit = 3
+alfars-warehouse = 3
+alfars-mine = 3
+alfars-lab = 3
+alfars-distributed = 3
+alfars = 4
+alfars-py = 4
+alfars-server = 4
+alfars-cli = 4
+
+[architecture.heavy_deps]
+libm = ["alfars-finmath"]
+pyo3 = ["alfars-py"]
+numpy = ["alfars-py"]
+axum = ["alfars-server"]
+arborsum-core = ["alfars-strat"]
+arborsum-gbdt = ["alfars-strat"]
+clarabel = ["alfars-book"]
+amd = ["alfars-book"]
+cudarc = ["alfars-executor"]
+lz4 = ["alfars-persistence"]
+rustix = ["alfars-persistence", "alfars-data"]
+cap-std = ["alfars-persistence", "alfars-data"]
+cap-fs-ext = ["alfars-persistence", "alfars-data"]
+windows-permissions = ["alfars-persistence"]
+winsafe = ["alfars-persistence"]
+zeroize = ["alfars-persistence"]
+tracing-appender = ["alfars-cli"]
+time = ["alfars-cli"]
+zip = ["alfars-cli"]
+
+[unsafe_audit]
+forbid_crates = [
+    "crates/alfars/src/lib.rs",
+    "crates/alfars-core/src/lib.rs",
+    "crates/alfars-contracts/src/lib.rs",
+    "crates/alfars-finmath/src/lib.rs",
+    "crates/alfars-data/src/lib.rs",
+    "crates/alfars-persistence/src/lib.rs",
+    "crates/alfars-expr/src/lib.rs",
+    "crates/alfars-strat/src/lib.rs",
+    "crates/alfars-audit/src/lib.rs",
+    "crates/alfars-risk/src/lib.rs",
+    "crates/alfars-book/src/lib.rs",
+    "crates/alfars-portfolio/src/lib.rs",
+    "crates/alfars-diag/src/lib.rs",
+    "crates/alfars-warehouse/src/lib.rs",
+    "crates/alfars-mine/src/lib.rs",
+    "crates/alfars-lab/src/lib.rs",
+    "crates/alfars-distributed/src/lib.rs",
+    "crates/alfars-server/src/main.rs",
+    "crates/alfars-cli/src/lib.rs",
+    "crates/alfars-cli/src/bin/alfars.rs",
+    "crates/alfars-cli/src/bin/alfars_coordinator.rs",
+    "crates/alfars-cli/src/bin/alfars_worker.rs",
+    "crates/alfars-cli/src/bin/fetch_akshare.rs",
+    "crates/alfars-cli/src/bin/fetch_tushare.rs",
+    "crates/alfars-cli/src/bin/migrate_lake.rs",
+]
+
+[unsafe_audit.allowed_files]
+"crates/alfars-py/src/arrow_bridge.rs" = "FFI: Arrow C Stream PyCapsule ABI ownership transfer"
+"crates/alfars-executor/src/gpu_t1.rs" = "GPU: CUDA kernel launch via cudarc (optional feature)"
+
+[strict_lint_ratchet]
+required_lints = [
+    "unreachable_pub",
+    "unused_crate_dependencies",
+    "clippy::expect_used",
+    "clippy::print_stdout",
+    "clippy::print_stderr",
+    "clippy::unused_self",
+    "clippy::allow_attributes_without_reason",
+]
+crates = [
+    "crates/alfars-core/src/lib.rs",
+    "crates/alfars-contracts/src/lib.rs",
+    "crates/alfars-finmath/src/lib.rs",
+    "crates/alfars-data/src/lib.rs",
+    "crates/alfars-persistence/src/lib.rs",
+    "crates/alfars-expr/src/lib.rs",
+    "crates/alfars-strat/src/lib.rs",
+    "crates/alfars-risk/src/lib.rs",
+    "crates/alfars-book/src/lib.rs",
+    "crates/alfars-portfolio/src/lib.rs",
+    "crates/alfars-executor/src/lib.rs",
+    "crates/alfars-diag/src/lib.rs",
+    "crates/alfars-audit/src/lib.rs",
+    "crates/alfars-warehouse/src/lib.rs",
+    "crates/alfars-mine/src/lib.rs",
+    "crates/alfars-lab/src/lib.rs",
+    "crates/alfars-distributed/src/lib.rs",
+    "crates/alfars/src/lib.rs",
+    "crates/alfars-server/src/main.rs",
+    "crates/alfars-cli/src/lib.rs",
+    "crates/alfars-py/src/lib.rs",
+]
+
+[diff_guard]
+# L4 public surface crates expose `pub` APIs consumed outside Rust (Python/HTTP/CLI/facade).
+skip_zero_caller_crates = ["alfars", "alfars-py", "alfars-cli", "alfars-server"]
+
+[structural_hygiene]
+# Permanent Rust 2024 granularity & layout invariants across all 21 crates (ADR-024 Stage 4):
+# zero `mod.rs`, zero `#[path = ...]`, zero production `pub use *`, zero single-file subdirs,
+# and every non-test production source file strictly bounded by `max_prod_loc`.
+max_prod_loc = 1550

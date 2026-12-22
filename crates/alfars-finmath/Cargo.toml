@@ -1,0 +1,18 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "alfars-finmath"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Pure-Rust scalar quantitative finance math solvers for options, implied volatility, bonds, and Merton DD."
+keywords = ["quantitative-finance", "options", "black-scholes", "fixed-income", "math"]
+categories = ["finance", "mathematics", "algorithms"]
+
+[dependencies]
+so-special.workspace = true
+
+[lints]
+workspace = true
